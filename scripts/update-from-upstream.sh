@@ -35,18 +35,26 @@ main() {
 
     local origin_sha
     origin_sha=$(git rev-parse origin/master)
-    [[ $(git rev-parse HEAD) == "$origin_sha" ]] \
-        || die "master ($(git rev-parse --short HEAD)) differs from origin/master ($(git rev-parse --short origin/master)); sort that out first"
+    if [[ $(git rev-parse HEAD) != "$origin_sha" ]]; then
+        # A finished rebase whose push never happened (--no-push, blocked push)
+        # leaves origin with nothing master lacks; anything else is a real divergence.
+        local missing
+        missing=$(git cherry HEAD "$origin_sha")
+        [[ $missing != *+* ]] \
+            || die "origin/master ($(git rev-parse --short "$origin_sha")) has commits master ($(git rev-parse --short HEAD)) lacks; sort that out first"
+        say "origin/master ($(git rev-parse --short "$origin_sha")) holds nothing master lacks; master will be pushed over it"
+    fi
 
-    local new
+    local new build=1
     new=$(git rev-list --count HEAD..upstream/master)
     if ((new == 0)); then
         say "Upstream has nothing new (upstream/master $(git rev-parse --short upstream/master))."
         if ((!force)) && [[ $("$dst" --version 2>/dev/null) == *"$(git rev-parse HEAD)"* ]]; then
-            say "Installed binary already matches master. Nothing to do."
-            return 0
+            say "Installed binary already matches master."
+            build=0
+        else
+            ((force)) || say "Installed binary doesn't match master; rebuilding."
         fi
-        ((force)) || say "Installed binary doesn't match master; rebuilding."
     else
         say "Upstream has $new new commit(s):"
         git log --oneline HEAD..upstream/master | sed 's/^/    /'
@@ -60,22 +68,25 @@ main() {
         fi
     fi
 
-    say "Building (release)"
-    cargo build --release
+    if ((build)); then
+        say "Building (release)"
+        cargo build --release
 
-    if [[ -e $dst ]]; then
-        # The running compositor is the last known-good build: keep it for rollback.
-        cp -p "$dst" "$dst.prev"
+        if [[ -e $dst ]]; then
+            # The running compositor is the last known-good build: keep it for rollback.
+            cp -p "$dst" "$dst.prev"
+        fi
+        install -m0755 target/release/cosmic-comp "$dst.new"
+        mv -f "$dst.new" "$dst" # rename, so the running compositor keeps its old inode
+        say "Installed $("$dst" --version)"
     fi
-    install -m0755 target/release/cosmic-comp "$dst.new"
-    mv -f "$dst.new" "$dst" # rename, so the running compositor keeps its old inode
-    say "Installed $("$dst" --version)"
 
     if ((push)) && [[ $(git rev-parse HEAD) != "$origin_sha" ]]; then
         say "Pushing rebased master to origin"
         git push --force-with-lease=master:"$origin_sha" origin master
     fi
 
+    ((build)) || return 0
     cat <<EOF
 
 Log out and back in to run the new build.
